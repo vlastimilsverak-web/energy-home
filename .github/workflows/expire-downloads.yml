@@ -1,0 +1,60 @@
+name: Expire app downloads
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_ids:
+        description: 'Remove these published release IDs now (comma separated)'
+        type: string
+        required: true
+permissions:
+  contents: write
+jobs:
+  expire:
+    if: github.repository == 'vlastimilsverak-web/energy-home' && (github.event_name == 'release' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Remove published downloads and keep Git tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import datetime, json, os, re, subprocess, time
+          with open(os.environ['GITHUB_EVENT_PATH']) as stream:
+              event = json.load(stream)
+          if os.environ['GITHUB_EVENT_NAME'] == 'release':
+              release = event['release']
+              ids = [release['id']]
+              when = datetime.datetime.fromisoformat(release['published_at'].replace('Z', '+00:00'))
+              time.sleep(max(0, min(900, when.timestamp() + 900 - time.time())))
+          else:
+              raw = event['inputs']['release_ids']
+              if not re.fullmatch(r'[0-9]+(,[0-9]+){0,49}', raw):
+                  raise ValueError('Expected numeric release IDs')
+              ids = list(dict.fromkeys(map(int, raw.split(','))))
+          base = 'repos/' + os.environ['GITHUB_REPOSITORY'] + '/releases/'
+          errors = []
+          for ident in ids:
+              url = base + str(int(ident))
+              for attempt in range(4):
+                  p = subprocess.run(['gh','api',url], capture_output=True, text=True)
+                  if p.returncode == 0:
+                      r = json.loads(p.stdout)
+                      if r['id'] != ident or r['draft'] or not r.get('published_at'):
+                          raise RuntimeError('Unpublished or mismatched release')
+                      if 'release' in event and r['published_at'] != release['published_at']:
+                          raise RuntimeError('Release was republished')
+                      deleted = subprocess.run(['gh','api','--method','DELETE',url])
+                      if deleted.returncode == 0:
+                          print('Removed release', ident)
+                          break
+                  elif 'HTTP 404' in p.stderr:
+                      print('Already absent', ident)
+                      break
+                  time.sleep(2**attempt)
+              else:
+                  errors.append(ident)
+          if errors:
+              raise RuntimeError('Check releases ' + str(errors))
